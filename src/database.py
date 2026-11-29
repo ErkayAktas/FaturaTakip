@@ -163,10 +163,20 @@ class InvoiceDatabase:
                         # Benzersiz dahili ID güvencesi
                         if "id" not in inv or not inv.get("id"):
                             inv["id"] = str(inv.get("invoice_number", "")) or str(uuid.uuid4())
+                        # Tevkifat alanı (varsayılan 0.0)
+                        if "tevkifat" not in inv or inv.get("tevkifat") is None:
+                            inv["tevkifat"] = 0.0
+                        else:
+                            try:
+                                inv["tevkifat"] = float(inv.get("tevkifat") or 0.0)
+                            except (ValueError, TypeError):
+                                inv["tevkifat"] = 0.0
+
                         if "total_amount" not in inv or inv.get("total_amount") is None:
                             tax_ex = float(inv.get("tax_excluded_amount") or 0.0)
                             kdv = float(inv.get("kdv_amount") or 0.0)
-                            inv["total_amount"] = round(tax_ex + kdv, 2)
+                            tevkifat = float(inv.get("tevkifat") or 0.0)
+                            inv["total_amount"] = round(tax_ex + kdv - tevkifat, 2)
                     return items
             except (json.JSONDecodeError, OSError):
                 return []
@@ -267,10 +277,19 @@ class InvoiceDatabase:
                 if "status" not in invoice_data or invoice_data["status"] == "pending_due_date":
                     invoice_data["status"] = "active"
 
+            if "tevkifat" not in invoice_data or invoice_data.get("tevkifat") is None:
+                invoice_data["tevkifat"] = 0.0
+            else:
+                try:
+                    invoice_data["tevkifat"] = float(invoice_data.get("tevkifat") or 0.0)
+                except (ValueError, TypeError):
+                    invoice_data["tevkifat"] = 0.0
+
             if "total_amount" not in invoice_data or invoice_data.get("total_amount") is None:
                 tax_ex = float(invoice_data.get("tax_excluded_amount") or 0.0)
                 kdv = float(invoice_data.get("kdv_amount") or 0.0)
-                invoice_data["total_amount"] = round(tax_ex + kdv, 2)
+                tevkifat = float(invoice_data.get("tevkifat") or 0.0)
+                invoice_data["total_amount"] = round(tax_ex + kdv - tevkifat, 2)
 
             if "created_at" not in invoice_data:
                 invoice_data["created_at"] = datetime.now().isoformat()

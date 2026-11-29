@@ -153,7 +153,8 @@ class VadeGirisDialog(BaseResponsiveDialog):
 
         tax_ex_val = float(self.invoice.get("tax_excluded_amount") or 0.0)
         kdv_val = float(self.invoice.get("kdv_amount") or 0.0)
-        total_val = float(self.invoice.get("total_amount") or (tax_ex_val + kdv_val))
+        tevkifat_val = float(self.invoice.get("tevkifat") or 0.0)
+        total_val = float(self.invoice.get("total_amount") if self.invoice.get("total_amount") is not None else (tax_ex_val + kdv_val - tevkifat_val))
         currency = str(self.invoice.get("currency", "TL"))
 
         total_lbl = QLabel(f"{total_val:,.2f} {currency}")
@@ -168,7 +169,13 @@ class VadeGirisDialog(BaseResponsiveDialog):
         info_layout.addRow("Kesim Tarihi:", date_lbl)
         info_layout.addRow("Vergi Hariç Fiyat:", tax_ex_lbl)
         info_layout.addRow("Vergi (KDV Tutarı):", kdv_lbl)
-        info_layout.addRow("Toplam Fiyat (Vergiler Dahil):", total_lbl)
+        if tevkifat_val > 0:
+            tevkifat_lbl = QLabel(f"-{tevkifat_val:,.2f} {currency}")
+            tevkifat_lbl.setStyleSheet("font-weight: bold; color: #FF4D4F; font-size: 13px;")
+            info_layout.addRow("KDV Tevkifat Tutarı:", tevkifat_lbl)
+            info_layout.addRow("Ödenecek Tutar (Toplam):", total_lbl)
+        else:
+            info_layout.addRow("Toplam Fiyat (Vergiler Dahil):", total_lbl)
 
         layout.addWidget(info_frame)
 
@@ -401,7 +408,8 @@ class OdemeGirisDialog(BaseResponsiveDialog):
         
         tax_ex = float(self.invoice.get("tax_excluded_amount", 0.0))
         kdv = float(self.invoice.get("kdv_amount", 0.0))
-        self.total_val = float(self.invoice.get("total_amount") or (tax_ex + kdv))
+        tevkifat = float(self.invoice.get("tevkifat", 0.0))
+        self.total_val = float(self.invoice.get("total_amount") if self.invoice.get("total_amount") is not None else (tax_ex + kdv - tevkifat))
         self.currency = str(self.invoice.get("currency", "TL"))
 
         tax_lbl = QLabel(f"{tax_ex:,.2f} {self.currency}")
@@ -412,9 +420,21 @@ class OdemeGirisDialog(BaseResponsiveDialog):
         kdv_lbl.setStyleSheet("color: #F59E0B; font-weight: bold;")
         info_layout.addRow("Vergi (KDV Tutarı):", kdv_lbl)
 
-        total_lbl = QLabel(f"{self.total_val:,.2f} {self.currency}")
-        total_lbl.setStyleSheet("color: #10B981; font-weight: bold; font-size: 14px;")
-        info_layout.addRow("Toplam Tutar:", total_lbl)
+        # Tevkifat Tutarı Düzenlenebilir Alanı (QDoubleSpinBox)
+        self.tevkifat_spin = QDoubleSpinBox()
+        self.tevkifat_spin.setRange(0.0, 999999999.0)
+        self.tevkifat_spin.setDecimals(2)
+        self.tevkifat_spin.setSuffix(f" {self.currency}")
+        self.tevkifat_spin.setValue(tevkifat)
+        self.tevkifat_spin.setStyleSheet(
+            "color: #FF4D4F; font-weight: bold; padding: 4px; background-color: #1E293B; border: 1px solid #334155; border-radius: 4px;"
+        )
+        self.tevkifat_spin.valueChanged.connect(self._on_tevkifat_spin_changed)
+        info_layout.addRow("KDV Tevkifat Tutarı:", self.tevkifat_spin)
+
+        self.total_lbl = QLabel(f"{self.total_val:,.2f} {self.currency}")
+        self.total_lbl.setStyleSheet("color: #10B981; font-weight: bold; font-size: 14px;")
+        info_layout.addRow("Ödenecek Tutar (Toplam):", self.total_lbl)
 
         # Mevcut Son Ödeme Tarihi (Vade)
         self.due_date_edit = QDateEdit()
@@ -750,6 +770,17 @@ class OdemeGirisDialog(BaseResponsiveDialog):
             if val < (self.total_val - 0.01):
                 self.radio_partial.setChecked(True)
 
+    def _on_tevkifat_spin_changed(self, new_tevkifat: float):
+        tax_ex = float(self.invoice.get("tax_excluded_amount", 0.0))
+        kdv = float(self.invoice.get("kdv_amount", 0.0))
+        self.total_val = round(max(0.0, tax_ex + kdv - new_tevkifat), 2)
+        if hasattr(self, "total_lbl"):
+            self.total_lbl.setText(f"{self.total_val:,.2f} {self.currency}")
+        if self.radio_paid.isChecked():
+            self.paid_amount_spin.setValue(self.total_val)
+        elif self.radio_partial.isChecked():
+            self._update_remaining_calculation()
+
     def _update_remaining_calculation(self):
         paid = self.paid_amount_spin.value()
         remaining = max(0.0, self.total_val - paid)
@@ -767,6 +798,8 @@ class OdemeGirisDialog(BaseResponsiveDialog):
             "due_date": due_date_str,
             "contact_name": contact_name,
             "contact_phone": contact_phone,
+            "tevkifat": round(self.tevkifat_spin.value(), 2) if hasattr(self, "tevkifat_spin") else 0.0,
+            "total_amount": round(self.total_val, 2),
         }
 
         if self.radio_paid.isChecked():
@@ -902,6 +935,13 @@ class NakitGirisDialog(BaseResponsiveDialog):
         self.kdv_spin.setStyleSheet("color: #F59E0B; font-weight: bold; padding: 6px;")
         self.kdv_spin.valueChanged.connect(self._recalc_total_from_parts)
 
+        self.tevkifat_spin = QDoubleSpinBox()
+        self.tevkifat_spin.setRange(0.0, 999999999.0)
+        self.tevkifat_spin.setDecimals(2)
+        self.tevkifat_spin.setSuffix(" TL")
+        self.tevkifat_spin.setStyleSheet("color: #FF4D4F; font-weight: bold; padding: 6px;")
+        self.tevkifat_spin.valueChanged.connect(self._recalc_total_from_parts)
+
         self.total_spin = QDoubleSpinBox()
         self.total_spin.setRange(0.0, 999999999.0)
         self.total_spin.setDecimals(2)
@@ -911,7 +951,8 @@ class NakitGirisDialog(BaseResponsiveDialog):
 
         form_layout.addRow("Vergi Hariç Tutar:", self.tax_ex_spin)
         form_layout.addRow("Vergi (KDV Tutarı):", self.kdv_spin)
-        form_layout.addRow("Toplam Fiyat (Vergiler Dahil) *:", self.total_spin)
+        form_layout.addRow("KDV Tevkifat Tutarı:", self.tevkifat_spin)
+        form_layout.addRow("Toplam Tutar / Fiyat *:", self.total_spin)
 
         layout.addWidget(form_frame)
 
@@ -999,8 +1040,9 @@ class NakitGirisDialog(BaseResponsiveDialog):
     def _recalc_total_from_parts(self):
         tax_ex = self.tax_ex_spin.value()
         kdv = self.kdv_spin.value()
+        tevkifat = getattr(self, "tevkifat_spin", None).value() if hasattr(self, "tevkifat_spin") else 0.0
         self.total_spin.blockSignals(True)
-        self.total_spin.setValue(round(tax_ex + kdv, 2))
+        self.total_spin.setValue(max(0.0, round(tax_ex + kdv - tevkifat, 2)))
         self.total_spin.blockSignals(False)
 
     def _on_total_spin_changed(self, total: float):
@@ -1039,6 +1081,7 @@ class NakitGirisDialog(BaseResponsiveDialog):
 
         tax_ex = round(self.tax_ex_spin.value(), 2)
         kdv = round(self.kdv_spin.value(), 2)
+        tevkifat = round(self.tevkifat_spin.value(), 2) if hasattr(self, "tevkifat_spin") else 0.0
         total = round(self.total_spin.value(), 2)
 
         if tax_ex == 0.0 and kdv == 0.0:
@@ -1063,6 +1106,7 @@ class NakitGirisDialog(BaseResponsiveDialog):
             "invoice_date": date_str,
             "tax_excluded_amount": tax_ex,
             "kdv_amount": kdv,
+            "tevkifat": tevkifat,
             "total_amount": total,
             "currency": "TL",
             "status": status,
@@ -1150,10 +1194,11 @@ class NakitDuzenleDialog(BaseResponsiveDialog):
         self.date_edit.setStyleSheet("padding: 6px; font-size: 13px;")
         form_layout.addRow("İşlem Tarihi *:", self.date_edit)
 
-        # 4. Fiyat / Tutar Alanları (Tutar düzenleme: Vergi Hariç, KDV ve Toplam Tutar)
+        # 4. Fiyat / Tutar Alanları (Tutar düzenleme: Vergi Hariç, KDV, Tevkifat ve Toplam Tutar)
         tax_ex = float(self.invoice.get("tax_excluded_amount") or 0.0)
         kdv = float(self.invoice.get("kdv_amount") or 0.0)
-        tot = float(self.invoice.get("total_amount") if self.invoice.get("total_amount") is not None else (tax_ex + kdv))
+        tevkifat = float(self.invoice.get("tevkifat") or 0.0)
+        tot = float(self.invoice.get("total_amount") if self.invoice.get("total_amount") is not None else (tax_ex + kdv - tevkifat))
 
         self.tax_ex_spin = QDoubleSpinBox()
         self.tax_ex_spin.setRange(0.0, 999999999.0)
@@ -1171,6 +1216,14 @@ class NakitDuzenleDialog(BaseResponsiveDialog):
         self.kdv_spin.setStyleSheet("color: #F59E0B; font-weight: bold; padding: 6px;")
         self.kdv_spin.valueChanged.connect(self._recalc_total_from_parts)
 
+        self.tevkifat_spin = QDoubleSpinBox()
+        self.tevkifat_spin.setRange(0.0, 999999999.0)
+        self.tevkifat_spin.setDecimals(2)
+        self.tevkifat_spin.setSuffix(" TL")
+        self.tevkifat_spin.setValue(tevkifat)
+        self.tevkifat_spin.setStyleSheet("color: #FF4D4F; font-weight: bold; padding: 6px;")
+        self.tevkifat_spin.valueChanged.connect(self._recalc_total_from_parts)
+
         self.total_spin = QDoubleSpinBox()
         self.total_spin.setRange(0.01, 999999999.0)
         self.total_spin.setDecimals(2)
@@ -1181,6 +1234,7 @@ class NakitDuzenleDialog(BaseResponsiveDialog):
 
         form_layout.addRow("Vergi Hariç Tutar:", self.tax_ex_spin)
         form_layout.addRow("Vergi (KDV Tutarı):", self.kdv_spin)
+        form_layout.addRow("KDV Tevkifat Tutarı:", self.tevkifat_spin)
         form_layout.addRow("Toplam Tutar / Fiyat *:", self.total_spin)
 
         layout.addWidget(form_frame)
@@ -1282,8 +1336,9 @@ class NakitDuzenleDialog(BaseResponsiveDialog):
     def _recalc_total_from_parts(self):
         tax_ex = self.tax_ex_spin.value()
         kdv = self.kdv_spin.value()
+        tevkifat = getattr(self, "tevkifat_spin", None).value() if hasattr(self, "tevkifat_spin") else 0.0
         self.total_spin.blockSignals(True)
-        self.total_spin.setValue(round(tax_ex + kdv, 2))
+        self.total_spin.setValue(max(0.0, round(tax_ex + kdv - tevkifat, 2)))
         self.total_spin.blockSignals(False)
 
     def _on_total_spin_changed(self, total: float):
@@ -1325,6 +1380,7 @@ class NakitDuzenleDialog(BaseResponsiveDialog):
 
         tax_ex = round(self.tax_ex_spin.value(), 2)
         kdv = round(self.kdv_spin.value(), 2)
+        tevkifat = round(self.tevkifat_spin.value(), 2) if hasattr(self, "tevkifat_spin") else 0.0
         total = round(self.total_spin.value(), 2)
 
         if tax_ex == 0.0 and kdv == 0.0:
@@ -1350,6 +1406,7 @@ class NakitDuzenleDialog(BaseResponsiveDialog):
             "invoice_date": date_str,
             "tax_excluded_amount": tax_ex,
             "kdv_amount": kdv,
+            "tevkifat": tevkifat,
             "total_amount": total,
             "currency": "TL",
             "status": status,

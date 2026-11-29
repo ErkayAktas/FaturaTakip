@@ -150,6 +150,9 @@ class FaturaTakipApp(QMainWindow):
         # Uygulama açılışında arka planda sessiz güncelleme kontrolü
         QTimer.singleShot(2000, lambda: self.updater.check_for_updates(silent_if_latest=True))
 
+        # Uygulama açılışında kayıtlı faturaları ve PDF'leri kontrol edip tevkifat/tutar farklarını veri kaybı olmadan onar
+        QTimer.singleShot(1500, self._check_and_heal_invoices_on_startup)
+
     def _setup_ui(self):
         # Ana widget ve layout
         central_widget = QWidget()
@@ -852,29 +855,38 @@ class FaturaTakipApp(QMainWindow):
 
         if table and count > 0:
             for r in checked_rows:
+                item_0 = table.item(r, 0)
+                inv_id = item_0.data(Qt.ItemDataRole.UserRole) if item_0 else None
+                inv = self.db.get_invoice(str(inv_id)) if inv_id else None
+
                 item_tax = table.item(r, 4)
                 item_kdv = table.item(r, 5)
                 item_tot = table.item(r, 6)
 
                 row_tax = getattr(item_tax, "numeric_value", None) if item_tax else None
-                row_kdv = getattr(item_kdv, "numeric_value", None) if item_kdv else None
                 row_tot = getattr(item_tot, "numeric_value", None) if item_tot else None
 
+                if item_kdv and hasattr(item_kdv, "net_kdv"):
+                    row_net_kdv = item_kdv.net_kdv
+                elif item_kdv and hasattr(item_kdv, "numeric_value"):
+                    row_net_kdv = item_kdv.numeric_value
+                else:
+                    row_net_kdv = None
+
                 # Hücrede numeric_value yoksa veritabanından yedek kontrolü yap
-                if row_tax is None or row_kdv is None or row_tot is None:
-                    item_0 = table.item(r, 0)
-                    inv_id = item_0.data(Qt.ItemDataRole.UserRole) if item_0 else None
-                    inv = self.db.get_invoice(str(inv_id)) if inv_id else None
+                if row_tax is None or row_net_kdv is None or row_tot is None:
                     if inv:
                         if row_tax is None:
                             row_tax = float(inv.get("tax_excluded_amount") or 0.0)
-                        if row_kdv is None:
-                            row_kdv = float(inv.get("kdv_amount") or 0.0)
+                        kdv_val = float(inv.get("kdv_amount") or 0.0)
+                        tevkifat_val = float(inv.get("tevkifat") or 0.0)
+                        if row_net_kdv is None:
+                            row_net_kdv = round(kdv_val - tevkifat_val, 2)
                         if row_tot is None:
-                            row_tot = float(inv.get("total_amount") if inv.get("total_amount") is not None else (row_tax + row_kdv))
+                            row_tot = float(inv.get("total_amount") if inv.get("total_amount") is not None else (row_tax + row_net_kdv))
 
                 sum_tax_ex += float(row_tax or 0.0)
-                sum_kdv += float(row_kdv or 0.0)
+                sum_kdv += float(row_net_kdv or 0.0)
                 sum_total += float(row_tot or 0.0)
 
         self.selected_tax_excluded_total = sum_tax_ex
@@ -981,7 +993,8 @@ class FaturaTakipApp(QMainWindow):
                 if inv:
                     tax_ex = float(inv.get("tax_excluded_amount") or 0.0)
                     kdv = float(inv.get("kdv_amount") or 0.0)
-                    tot = float(inv.get("total_amount") if inv.get("total_amount") is not None else (tax_ex + kdv))
+                    tevkifat = float(inv.get("tevkifat") or 0.0)
+                    tot = float(inv.get("total_amount") if inv.get("total_amount") is not None else (tax_ex + kdv - tevkifat))
                     self.db.update_invoice(
                         inv_id,
                         {
@@ -1244,10 +1257,27 @@ class FaturaTakipApp(QMainWindow):
     def _on_duplicate_skipped(self, inv_no: str, file_name: str):
         self.status_bar.showMessage(f"Mükerrer fatura atlandı: {inv_no} ({file_name})", 4000)
 
-    @pyqtSlot(int, int)
-    def _on_scan_finished(self, added: int, total: int):
+    @pyqtSlot(int, int, int)
+    def _on_scan_finished(self, added: int, total: int, updated: int = 0):
         self.refresh_all_tabs()
-        self.status_bar.showMessage(f"Tarama tamamlandı: {total} PDF taranarak {added} yeni fatura eklendi.", 6000)
+        if updated > 0:
+            msg = f"Tarama tamamlandı: {total} PDF incelendi. {added} yeni fatura eklendi, {updated} faturanın tutarları güncellendi."
+        else:
+            msg = f"Tarama tamamlandı: {total} PDF incelendi. {added} yeni fatura eklendi."
+        self.status_bar.showMessage(msg, 6000)
+
+    def _check_and_heal_invoices_on_startup(self):
+        """Uygulama açılışında kayıtlı PDF'leri sessizce kontrol edip tevkifat/tutar farkı varsa güvenle onarır."""
+        try:
+            added, total, updated = self.watcher.scan_existing_files()
+            if updated > 0 or added > 0:
+                self.refresh_all_tabs()
+                if hasattr(self, "dropbox_sync") and self.dropbox_sync and self.dropbox_sync.is_configured():
+                    self.dropbox_sync.trigger_instant_upload()
+                if updated > 0:
+                    self.status_bar.showMessage(f"Açılış Kontrolü: {updated} faturanın tevkifat ve tutar verileri güncellendi.", 6000)
+        except Exception as e:
+            print(f"Açılış fatura kontrolü hatası: {e}")
 
     @pyqtSlot(str)
     def _on_log_message(self, msg: str):
@@ -1385,22 +1415,25 @@ class FaturaTakipApp(QMainWindow):
                     item_tax = table.item(row, 4)
                     if item_tax and hasattr(item_tax, "numeric_value"):
                         fil_tax_excluded += item_tax.numeric_value
-                    # Sütun 5: Vergi (KDV Tutarı)
+                    # Sütun 5: Vergi (Net KDV Tutarı = KDV - Tevkifat)
                     item_kdv = table.item(row, 5)
-                    if item_kdv and hasattr(item_kdv, "numeric_value"):
-                        fil_kdv += item_kdv.numeric_value
-                    # Sütun 6: Toplam Fiyat (Vergiler Dahil)
+                    if item_kdv:
+                        if hasattr(item_kdv, "net_kdv"):
+                            fil_kdv += item_kdv.net_kdv
+                        elif hasattr(item_kdv, "numeric_value"):
+                            fil_kdv += item_kdv.numeric_value
+                    # Sütun 6: Toplam Fiyat (Ödenecek Tutar)
                     item_tot = table.item(row, 6)
                     if item_tot and hasattr(item_tot, "numeric_value"):
                         fil_total += item_tot.numeric_value
         elif displayed_paid_invoices is not None and (table is None or table.rowCount() == 0) and tab_idx < 5:
             fil_tax_excluded = sum(float(i.get("tax_excluded_amount") or 0.0) for i in displayed_paid_invoices)
-            fil_kdv = sum(float(i.get("kdv_amount") or 0.0) for i in displayed_paid_invoices)
+            fil_kdv = sum(float(i.get("kdv_amount") or 0.0) - float(i.get("tevkifat") or 0.0) for i in displayed_paid_invoices)
             fil_total = sum(
                 float(
                     i.get("total_amount")
                     if i.get("total_amount") is not None
-                    else ((i.get("tax_excluded_amount") or 0.0) + (i.get("kdv_amount") or 0.0))
+                    else ((i.get("tax_excluded_amount") or 0.0) + (i.get("kdv_amount") or 0.0) - (i.get("tevkifat") or 0.0))
                 )
                 for i in displayed_paid_invoices
             )
@@ -1461,14 +1494,24 @@ class FaturaTakipApp(QMainWindow):
 
             # 5: Vergi (KDV Tutarı)
             kdv = float(inv.get("kdv_amount") or 0.0)
-            kdv_item = NumericTableWidgetItem(kdv, f"{kdv:,.2f} {cur}")
+            tevkifat = float(inv.get("tevkifat") or 0.0)
+            if tevkifat > 0:
+                kdv_display = f"{kdv:,.2f} {cur} / <span style='color:#ff4d4f; font-weight:bold;'>-{tevkifat:,.2f} {cur}</span>"
+            else:
+                kdv_display = f"{kdv:,.2f} {cur}"
+            kdv_item = NumericTableWidgetItem(kdv, kdv_display)
+            kdv_item.raw_kdv = kdv
+            kdv_item.tevkifat = tevkifat
+            kdv_item.net_kdv = round(kdv - tevkifat, 2)
+            kdv_item.setData(Qt.ItemDataRole.UserRole, kdv)
+            kdv_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table_pending.setItem(row, 5, kdv_item)
 
-            # 6: Toplam Fiyat (Vergiler Dahil)
+            # 6: Toplam Fiyat (Ödenecek Tutar)
             tot_amt = float(
                 inv.get("total_amount")
                 if inv.get("total_amount") is not None
-                else (tax_ex + kdv)
+                else (tax_ex + kdv - tevkifat)
             )
             tot_item = NumericTableWidgetItem(tot_amt, f"{tot_amt:,.2f} {cur}")
             self.table_pending.setItem(row, 6, tot_item)
@@ -1538,14 +1581,24 @@ class FaturaTakipApp(QMainWindow):
 
             # 5: Vergi (KDV Tutarı)
             kdv = float(inv.get("kdv_amount") or 0.0)
-            kdv_item = NumericTableWidgetItem(kdv, f"{kdv:,.2f} {cur}")
+            tevkifat = float(inv.get("tevkifat") or 0.0)
+            if tevkifat > 0:
+                kdv_display = f"{kdv:,.2f} {cur} / <span style='color:#ff4d4f; font-weight:bold;'>-{tevkifat:,.2f} {cur}</span>"
+            else:
+                kdv_display = f"{kdv:,.2f} {cur}"
+            kdv_item = NumericTableWidgetItem(kdv, kdv_display)
+            kdv_item.raw_kdv = kdv
+            kdv_item.tevkifat = tevkifat
+            kdv_item.net_kdv = round(kdv - tevkifat, 2)
+            kdv_item.setData(Qt.ItemDataRole.UserRole, kdv)
+            kdv_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table_all.setItem(row, 5, kdv_item)
 
-            # 6: Toplam Fiyat (Vergiler Dahil)
+            # 6: Toplam Fiyat (Ödenecek Tutar)
             tot_amt = float(
                 inv.get("total_amount")
                 if inv.get("total_amount") is not None
-                else (tax_ex + kdv)
+                else (tax_ex + kdv - tevkifat)
             )
             tot_item = NumericTableWidgetItem(tot_amt, f"{tot_amt:,.2f} {cur}")
             self.table_all.setItem(row, 6, tot_item)
@@ -1665,14 +1718,24 @@ class FaturaTakipApp(QMainWindow):
 
             # 5: Vergi (KDV Tutarı)
             kdv = float(inv.get("kdv_amount") or 0.0)
-            kdv_item = NumericTableWidgetItem(kdv, f"{kdv:,.2f} {cur}")
+            tevkifat = float(inv.get("tevkifat") or 0.0)
+            if tevkifat > 0:
+                kdv_display = f"{kdv:,.2f} {cur} / <span style='color:#ff4d4f; font-weight:bold;'>-{tevkifat:,.2f} {cur}</span>"
+            else:
+                kdv_display = f"{kdv:,.2f} {cur}"
+            kdv_item = NumericTableWidgetItem(kdv, kdv_display)
+            kdv_item.raw_kdv = kdv
+            kdv_item.tevkifat = tevkifat
+            kdv_item.net_kdv = round(kdv - tevkifat, 2)
+            kdv_item.setData(Qt.ItemDataRole.UserRole, kdv)
+            kdv_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table_due.setItem(row, 5, kdv_item)
 
-            # 6: Toplam Fiyat (Vergiler Dahil)
+            # 6: Toplam Fiyat (Ödenecek Tutar)
             tot_amt = float(
                 inv.get("total_amount")
                 if inv.get("total_amount") is not None
-                else (tax_ex + kdv)
+                else (tax_ex + kdv - tevkifat)
             )
             tot_item = NumericTableWidgetItem(tot_amt, f"{tot_amt:,.2f} {cur}")
             self.table_due.setItem(row, 6, tot_item)
@@ -1790,14 +1853,24 @@ class FaturaTakipApp(QMainWindow):
 
             # 5: Vergi (KDV Tutarı)
             kdv = float(inv.get("kdv_amount") or 0.0)
-            kdv_item = NumericTableWidgetItem(kdv, f"{kdv:,.2f} {cur}")
+            tevkifat = float(inv.get("tevkifat") or 0.0)
+            if tevkifat > 0:
+                kdv_display = f"{kdv:,.2f} {cur} / <span style='color:#ff4d4f; font-weight:bold;'>-{tevkifat:,.2f} {cur}</span>"
+            else:
+                kdv_display = f"{kdv:,.2f} {cur}"
+            kdv_item = NumericTableWidgetItem(kdv, kdv_display)
+            kdv_item.raw_kdv = kdv
+            kdv_item.tevkifat = tevkifat
+            kdv_item.net_kdv = round(kdv - tevkifat, 2)
+            kdv_item.setData(Qt.ItemDataRole.UserRole, kdv)
+            kdv_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table_unpaid.setItem(row, 5, kdv_item)
 
-            # 6: Toplam Fiyat (Vergiler Dahil)
+            # 6: Toplam Fiyat (Ödenecek Tutar)
             tot_amt = float(
                 inv.get("total_amount")
                 if inv.get("total_amount") is not None
-                else (tax_ex + kdv)
+                else (tax_ex + kdv - tevkifat)
             )
             tot_item = NumericTableWidgetItem(tot_amt, f"{tot_amt:,.2f} {cur}")
             self.table_unpaid.setItem(row, 6, tot_item)
@@ -1873,14 +1946,24 @@ class FaturaTakipApp(QMainWindow):
 
             # 5: Vergi (KDV Tutarı)
             kdv = float(inv.get("kdv_amount") or 0.0)
-            kdv_item = NumericTableWidgetItem(kdv, f"{kdv:,.2f} {cur}")
+            tevkifat = float(inv.get("tevkifat") or 0.0)
+            if tevkifat > 0:
+                kdv_display = f"{kdv:,.2f} {cur} / <span style='color:#ff4d4f; font-weight:bold;'>-{tevkifat:,.2f} {cur}</span>"
+            else:
+                kdv_display = f"{kdv:,.2f} {cur}"
+            kdv_item = NumericTableWidgetItem(kdv, kdv_display)
+            kdv_item.raw_kdv = kdv
+            kdv_item.tevkifat = tevkifat
+            kdv_item.net_kdv = round(kdv - tevkifat, 2)
+            kdv_item.setData(Qt.ItemDataRole.UserRole, kdv)
+            kdv_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table_paid.setItem(row, 5, kdv_item)
 
-            # 6: Toplam Fiyat (Vergiler Dahil)
+            # 6: Toplam Fiyat (Ödenecek Tutar)
             tot_amt = float(
                 inv.get("total_amount")
                 if inv.get("total_amount") is not None
-                else (tax_ex + kdv)
+                else (tax_ex + kdv - tevkifat)
             )
             tot_item = NumericTableWidgetItem(tot_amt, f"{tot_amt:,.2f} {cur}")
             self.table_paid.setItem(row, 6, tot_item)
@@ -2364,7 +2447,7 @@ class FaturaTakipApp(QMainWindow):
             subprocess.run(["xdg-open", watch_path])
 
     def _scan_folder_now(self):
-        added, total = self.watcher.scan_existing_files()
+        added, total, updated = self.watcher.scan_existing_files()
 
         # Otomatik PDF Yükleme: Klasör tarandığında mevcut PDF'leri Dropbox'a yedekle
         if hasattr(self, "dropbox_sync") and self.dropbox_sync and self.dropbox_sync.is_configured():
@@ -2374,11 +2457,23 @@ class FaturaTakipApp(QMainWindow):
                     if f.lower().endswith(".pdf") and not f.startswith("."):
                         full_p = os.path.join(watch_path, f)
                         self.dropbox_sync.upload_pdf(full_p, f)
+            if updated > 0:
+                self.dropbox_sync.trigger_instant_upload()
+
+        if updated > 0:
+            self.refresh_all_tabs()
+
+        info_lines = [
+            f"TasımaFaturaları klasöründe {total} adet PDF bulundu.",
+            f"{added} yeni fatura sisteme dahil edildi.",
+        ]
+        if updated > 0:
+            info_lines.append(f"{updated} adet kayıtlı faturanın tevkifat/tutar bilgisi güncellendi.")
 
         QMessageBox.information(
             self,
             "Klasör Taraması",
-            f"TasımaFaturaları klasöründe {total} adet PDF bulundu.\n{added} yeni fatura sisteme dahil edildi.",
+            "\n".join(info_lines),
         )
 
     def closeEvent(self, event):

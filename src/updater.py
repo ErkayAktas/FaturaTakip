@@ -52,9 +52,9 @@ def parse_version_tuple(v_str: str) -> tuple:
     """
     Sürüm metnini tam sayı tuple'ına çevirir.
     Örnek:
-      "v1.0.9" -> (1, 0, 9)
+      "v1.0.10" -> (1, 0, 9)
       "v1.0.10" -> (1, 0, 10)
-      "1.0.9" -> (1, 0, 5)
+      "1.0.10" -> (1, 0, 5)
       "v1.0.0-build.12" -> (1, 0, 0, 12)
     """
     if not v_str:

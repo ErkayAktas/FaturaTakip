@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, List, Optional
-from PyQt6.QtCore import QEvent, QPoint, QRect, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QKeyEvent, QKeySequence, QPainter
+from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QKeyEvent, QKeySequence, QPainter, QTextDocument
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -143,7 +143,7 @@ class CustomInvoiceRowDelegate(QStyledItemDelegate):
                 painter.restore()
                 return
 
-        # 2. Standart Metni boya
+        # 2. Standart veya Zengin Metni (HTML / Tevkifat) boya
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         painter.setPen(txt_color)
 
@@ -161,7 +161,27 @@ class CustomInvoiceRowDelegate(QStyledItemDelegate):
 
         # Padding payı ile metin çizimi
         text_rect = option.rect.adjusted(10, 0, -10, 0)
-        painter.drawText(text_rect, int(text_align), text)
+
+        # Eğer HTML formatı (örn. Tevkifat <span ...>) içeriyorsa QTextDocument ile render et
+        if "<" in text and ">" in text:
+            doc = QTextDocument()
+            doc.setDefaultFont(font)
+            align_css = "right" if bool(text_align & Qt.AlignmentFlag.AlignRight) else ("center" if bool(text_align & Qt.AlignmentFlag.AlignHCenter) else "left")
+            base_color = txt_color.name()
+            font_size = f"{font.pointSize()}pt" if font.pointSize() > 0 else "12px"
+            family_str = f"font-family: {font.family()}; " if font.family() else ""
+            bold_str = "font-weight: bold; " if font.bold() else ""
+            html = f"<div style='text-align: {align_css}; color: {base_color}; {family_str}{bold_str}font-size: {font_size};'>{text}</div>"
+            doc.setHtml(html)
+            doc.setTextWidth(text_rect.width())
+            doc_h = doc.size().height()
+            y_off = text_rect.y() + (text_rect.height() - doc_h) / 2.0
+            painter.save()
+            painter.translate(text_rect.x(), y_off)
+            doc.drawContents(painter, QRectF(0, 0, text_rect.width(), text_rect.height()))
+            painter.restore()
+        else:
+            painter.drawText(text_rect, int(text_align), text)
 
         painter.restore()
 

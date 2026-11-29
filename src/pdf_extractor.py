@@ -405,25 +405,32 @@ class PDFExtractor:
 
         return 0.0, "TL"
 
+    def _clean_ratio_and_percent(self, text: str) -> str:
+        """%20, %18, %10 gibi yüzdeleri veya (2/10), (5/10) gibi tevkifat oranlarını filtreler."""
+        cleaned = re.sub(r"\(\s*%\s*\d+\s*\)", "", text)
+        cleaned = re.sub(r"%\s*\d+", "", cleaned)
+        cleaned = re.sub(r"\(\s*\d+\s*/\s*\d+\s*\)", "", cleaned)
+        cleaned = re.sub(r"\b\d+\s*/\s*\d+\b", "", cleaned)
+        return cleaned.strip()
+
     def _extract_monetary_value_from_line(self, line: str, next_lines: list = None) -> Tuple[float, str]:
         """
         Bir etiket satırından veya takip eden satırlardan para tutarını ayrıştırır.
-        %20, %18, %10 gibi vergi oranlarını veya yüzdeleri filtreler, asıl parasal tutarı bulur.
+        %20, %18, %10 gibi vergi oranlarını veya (5/10) gibi tevkifat oranlarını filtreler, asıl parasal tutarı bulur.
         """
         clean_line = line.strip()
 
         # 1. Satırda ':' varsa sağ tarafını kontrol et
         if ":" in clean_line:
             after_colon = clean_line.split(":", 1)[1].strip()
-            # %20 gibi oranları temizle
-            after_colon_clean = re.sub(r"%\s*\d+", "", after_colon).strip()
+            after_colon_clean = self._clean_ratio_and_percent(after_colon)
             val, cur = self.parse_amount(after_colon_clean)
             if val > 0:
                 return val, cur
 
-        # 2. Satırdaki tüm sayıları incele (%20 gibi oranları eleyerek)
-        without_percent = re.sub(r"%\s*\d+", "", clean_line)
-        numbers = re.findall(r"[\d\.,]+", without_percent)
+        # 2. Satırdaki tüm sayıları incele (%20 ve 5/10 gibi oranları eleyerek)
+        without_ratios = self._clean_ratio_and_percent(clean_line)
+        numbers = re.findall(r"[\d\.,]+", without_ratios)
         for num_str in reversed(numbers):
             val, cur = self.parse_amount(num_str)
             if val > 0:
@@ -438,10 +445,10 @@ class PDFExtractor:
                 nxt_clean = nxt.strip()
                 if not nxt_clean:
                     continue
-                # Eğer satır sadece yüzde veya oran ise (%20, 20 vb.) atla
-                if nxt_clean.startswith("%") or (nxt_clean.isdigit() and int(nxt_clean) in (1, 8, 10, 18, 20)):
+                # Eğer satır sadece yüzde veya oran ise (%20, 20, 5/10 vb.) atla
+                if nxt_clean.startswith("%") or "/" in nxt_clean or (nxt_clean.isdigit() and int(nxt_clean) in (1, 8, 10, 18, 20)):
                     continue
-                clean_nxt = re.sub(r"%\s*\d+", "", nxt_clean)
+                clean_nxt = self._clean_ratio_and_percent(nxt_clean)
                 nxt_numbers = re.findall(r"[\d\.,]+", clean_nxt)
                 for num_str in reversed(nxt_numbers):
                     val, cur = self.parse_amount(num_str)
@@ -453,21 +460,25 @@ class PDFExtractor:
 
         return 0.0, ""
 
-    def find_all_amounts(self, text: str, file_name: str = "") -> Tuple[float, float, float, str]:
+    def find_all_amounts(self, text: str, file_name: str = "") -> Tuple[float, float, float, float, str]:
         """
         PDF içerisinden:
-        1. Toplam Fiyat (Vergiler Dahil Toplam Tutar)
+        1. Ödenecek Tutar / Toplam Fiyat (Öncelik Ödenecek Tutar'da)
         2. Vergi Hariç Tutar (Mal Hizmet Toplam Tutarı / KDV Matrahı)
         3. KDV Tutarı (Hesaplanan KDV)
+        4. KDV Tevkifat Tutarı (Varsa)
         ve Para Birimini tam eşleşme (Regex/Split) ve tutarlılık doğrulaması ile ayrıştırır.
-        (total_amount, tax_excluded_amount, kdv_amount, currency) döner.
+        (total_amount, tax_excluded_amount, kdv_amount, tevkifat_amount, currency) döner.
         """
         text_clean = self.clean_text_encoding(text)
         lines = [line.strip() for line in text_clean.splitlines() if line.strip()]
 
         total_amount = 0.0
+        payable_amount = 0.0
+        gross_total = 0.0
         tax_excluded = 0.0
         kdv_amt = 0.0
+        tevkifat_amt = 0.0
         currency = "TL"
 
         # 1. SATIR SATIR TAM EŞLEŞME (SPLIT VE ETİKET TARAMA)
@@ -479,16 +490,26 @@ class PDFExtractor:
             if any(h in line_up for h in ["BİRİM FİYAT", "BIRIM FIYAT", "MAL HİZMET", "MAL HIZMET"]) and any(h in line_up for h in ["SIRA", "MİKTAR", "MIKTAR", "ORANI"]):
                 continue
 
-            # A. KDV Tutarı ("Hesaplanan KDV", "HesaplananKDV", "KDV Tutarı", "Toplam KDV")
-            # Öncelikli tam eşleşme: "Hesaplanan KDV" (boşluklu veya bitişik)
-            if re.search(r"Hesaplanan\s*KDV", line, re.IGNORECASE) or any(k in line_up for k in ["HESAPLANAN KDV", "HESAPLANANKDV", "KDV TUTARI", "TOPLAM KDV", "VERGİ TUTARI", "VERGI TUTARI"]):
+            # Tevkifata Tabi İşlem Tutarı / Tevkifata Tabi İşlem Üzerinden Hes. KDV satırlarını kesinlikle tevkifat tutarı olarak eşleştirme
+            is_tevkifata_tabi = any(k in line_up for k in ["TEVKİFATA TABİ", "TEVKIFATA TABI", "TEVKİFATATABİ", "TEVKIFATATABI"])
+
+            # A. KDV Tevkifat Tutarı (Yalnızca "KDV Tevkifat Tutarı" veya "Hesaplanan KDV Tevkifatı")
+            if not is_tevkifata_tabi and (re.search(r"KDV\s+Tevkifat\s+Tutar[ıi]", line, re.IGNORECASE) or re.search(r"Hesaplanan\s+KDV\s+Tevkifat[ıi]?", line, re.IGNORECASE)):
+                if tevkifat_amt == 0.0:
+                    val, cur = self._extract_monetary_value_from_line(line, next_slice)
+                    if val > 0:
+                        tevkifat_amt = val
+                        if cur: currency = cur
+
+            # B. KDV Tutarı ("Hesaplanan KDV", "HesaplananKDV", "KDV Tutarı", "Toplam KDV")
+            elif not is_tevkifata_tabi and (re.search(r"Hesaplanan\s*KDV", line, re.IGNORECASE) or any(k in line_up for k in ["HESAPLANAN KDV", "HESAPLANANKDV", "KDV TUTARI", "TOPLAM KDV", "VERGİ TUTARI", "VERGI TUTARI"])):
                 if kdv_amt == 0.0:
                     val, cur = self._extract_monetary_value_from_line(line, next_slice)
                     if val > 0:
                         kdv_amt = val
                         if cur: currency = cur
 
-            # B. Vergi Hariç Tutar ("Vergi Hariç Tutar", "VergiHariçTutar", "Mal Hizmet Toplam Tutarı", "KDV Matrahı")
+            # C. Vergi Hariç Tutar ("Vergi Hariç Tutar", "VergiHariçTutar", "Mal Hizmet Toplam Tutarı", "KDV Matrahı")
             if re.search(r"Vergi\s*Hari[çc]", line, re.IGNORECASE) or any(k in line_up for k in ["VERGİ HARİÇ", "VERGI HARIC", "VERGİHARİÇ", "VERGIHARIC", "MAL HİZMET TOPLAM", "MAL HIZMET TOPLAM", "KDV MATRAHI", "MATRAH", "ARA TOPLAM"]):
                 if tax_excluded == 0.0:
                     val, cur = self._extract_monetary_value_from_line(line, next_slice)
@@ -496,25 +517,51 @@ class PDFExtractor:
                         tax_excluded = val
                         if cur: currency = cur
 
-            # C. Toplam Fiyat / Vergiler Dahil ("Vergiler Dahil Toplam Tutar", "VergilerDahilToplamTutar", "Ödenecek Tutar", "Genel Toplam")
-            if re.search(r"Vergiler\s*Dahil", line, re.IGNORECASE) or any(k in line_up for k in ["VERGİLER DAHİL TOPLAM", "VERGILER DAHIL TOPLAM", "VERGİLER DAHİL", "VERGILER DAHIL", "VERGİLERDAHİL", "VERGILERDAHIL", "ÖDENECEK TUTAR", "ODENECEK TUTAR", "GENEL TOPLAM"]):
-                if total_amount == 0.0:
+            # D. Ödenecek Tutar ("Ödenecek Tutar", "ÖdenecekToplamTutar") - Öncelikli Toplam
+            if re.search(r"Ödenecek\s*Tutar|Odenecek\s*Tutar", line, re.IGNORECASE) or any(k in line_up for k in ["ÖDENECEK TUTAR", "ODENECEK TUTAR", "ÖDENECEKTOPLAMTUTAR", "ODENECEKTOPLAMTUTAR"]):
+                if payable_amount == 0.0:
                     val, cur = self._extract_monetary_value_from_line(line, next_slice)
                     if val > 0:
-                        total_amount = val
+                        payable_amount = val
+                        if cur: currency = cur
+
+            # E. Vergiler Dahil Toplam Tutar / Genel Toplam (Ödenecek Tutar bulunamazsa fallback)
+            elif re.search(r"Vergiler\s*Dahil", line, re.IGNORECASE) or any(k in line_up for k in ["VERGİLER DAHİL TOPLAM", "VERGILER DAHIL TOPLAM", "VERGİLER DAHİL", "VERGILER DAHIL", "VERGİLERDAHİL", "VERGILERDAHIL", "GENEL TOPLAM", "FATURA TOPLAMI"]):
+                if gross_total == 0.0:
+                    val, cur = self._extract_monetary_value_from_line(line, next_slice)
+                    if val > 0:
+                        gross_total = val
                         if cur: currency = cur
 
         # 2. REGEX İLE TAM VE GÜVENLİ ARAMA (FALLBACK)
-        # KDV Tutarı Regex (özellikle %20 oranını atlayıp asıl KDV tutarını yakalar)
+        # Tevkifat Tutarı Regex (parantez içindeki oranları atlayıp asıl tutarı yakalar)
+        # Kesin kural: Yalnızca KDV Tevkifat Tutarı veya Hesaplanan KDV Tevkifatı satırları
+        # Tevkifata Tabi İşlem Tutarı veya Tevkifata Tabi İşlem Üzerinden Hes. KDV satırlarını kesinlikle dışlar
+        if tevkifat_amt == 0.0:
+            patterns_tevkifat = [
+                re.compile(r"KDV\s+Tevkifat\s+Tutar[ıi](?:\s*\([^)]*\))?\s*[:\-]?\s*([0-9\.,]+(?:\s*(?:TL|TRY|USD|EUR))?)", re.IGNORECASE),
+                re.compile(r"Hesaplanan\s+KDV\s+Tevkifat[ıi]?(?:\s*\([^)]*\))?\s*[:\-]?\s*([0-9\.,]+(?:\s*(?:TL|TRY|USD|EUR))?)", re.IGNORECASE),
+            ]
+            for pat in patterns_tevkifat:
+                m = pat.search(text_clean)
+                if m:
+                    raw_val = self._clean_ratio_and_percent(m.group(1))
+                    val, cur = self.parse_amount(raw_val)
+                    if val > 0:
+                        tevkifat_amt = val
+                        if cur: currency = cur
+                        break
+
+        # KDV Tutarı Regex (Tevkifat olmayan satırlar)
         if kdv_amt == 0.0:
             patterns_kdv = [
-                re.compile(r"Hesaplanan\s+KDV(?:\s*\(?\s*%\s*\d+\s*\)?)?\s*[:\-\s]*([0-9\.,]+(?:\s*(?:TL|TRY|USD|EUR))?)", re.IGNORECASE),
+                re.compile(r"(?<!Tevkifat\s)Hesaplanan\s+KDV(?:\s*\(?\s*%\s*\d+\s*\)?)?\s*[:\-\s]*([0-9\.,]+(?:\s*(?:TL|TRY|USD|EUR))?)", re.IGNORECASE),
                 re.compile(r"(?:KDV\s+Tutar[ıi]|Toplam\s+KDV|Vergi\s+Tutar[ıi])\s*(?:\([^\)]*\))?\s*[:\-\s]*([0-9\.,]+(?:\s*(?:TL|TRY|USD|EUR))?)", re.IGNORECASE),
             ]
             for pat in patterns_kdv:
                 m = pat.search(text_clean)
                 if m:
-                    raw_val = re.sub(r"%\s*\d+", "", m.group(1)).strip()
+                    raw_val = self._clean_ratio_and_percent(m.group(1))
                     val, cur = self.parse_amount(raw_val)
                     if val > 0:
                         kdv_amt = val
@@ -536,52 +583,83 @@ class PDFExtractor:
                         if cur: currency = cur
                         break
 
-        # Toplam Fiyat / Vergiler Dahil Tutar Regex
-        if total_amount == 0.0:
-            patterns_total = [
-                re.compile(r"(?:Vergiler\s+Dahil\s+Toplam\s+Tutar[ıi]?|Vergiler\s+Dahil\s+Toplam)\s*[:\-\s]*([0-9\.,]+(?:\s*(?:TL|TRY|USD|EUR))?)", re.IGNORECASE),
-                re.compile(r"(?:Ödenecek\s+Tutar|Odenecek\s+Tutar|Genel\s+Toplam|Toplam\s+Tutar|Fatura\s+Tutar[ıi]?)\s*[:\-\s]*([0-9\.,]+(?:\s*(?:TL|TRY|USD|EUR))?)", re.IGNORECASE),
+        # Ödenecek Tutar Regex
+        if payable_amount == 0.0:
+            patterns_payable = [
+                re.compile(r"(?:Ödenecek\s+Tutar[ıi]?|Odenecek\s+Tutar[ıi]?|Ödenecek\s+Toplam\s+Tutar[ıi]?)\s*[:\-\s]*([0-9\.,]+(?:\s*(?:TL|TRY|USD|EUR))?)", re.IGNORECASE),
             ]
-            for pat in patterns_total:
+            for pat in patterns_payable:
                 m = pat.search(text_clean)
                 if m:
                     val, cur = self.parse_amount(m.group(1))
                     if val > 0:
-                        total_amount = val
+                        payable_amount = val
                         if cur: currency = cur
                         break
 
-        # Genel miktar araması fallback
-        if total_amount == 0.0:
+        # Vergiler Dahil Toplam / Genel Toplam Regex
+        if gross_total == 0.0:
+            patterns_gross = [
+                re.compile(r"(?:Vergiler\s+Dahil\s+Toplam\s+Tutar[ıi]?|Vergiler\s+Dahil\s+Toplam)\s*[:\-\s]*([0-9\.,]+(?:\s*(?:TL|TRY|USD|EUR))?)", re.IGNORECASE),
+                re.compile(r"(?:Genel\s+Toplam|Toplam\s+Tutar|Fatura\s+Tutar[ıi]?)\s*[:\-\s]*([0-9\.,]+(?:\s*(?:TL|TRY|USD|EUR))?)", re.IGNORECASE),
+            ]
+            for pat in patterns_gross:
+                m = pat.search(text_clean)
+                if m:
+                    val, cur = self.parse_amount(m.group(1))
+                    if val > 0:
+                        gross_total = val
+                        if cur: currency = cur
+                        break
+
+        # Doğrulama: Yakalanan tevkifat değeri hesaplanan_kdv değerinden büyük olamaz (büyükse hatalı eşleşmedir, 0.0 kabul et)
+        if tevkifat_amt > 0 and kdv_amt > 0 and tevkifat_amt > kdv_amt:
+            tevkifat_amt = 0.0
+
+        # 3. MATEMATİKSEL TUTARLILIK VE TOPLAM TUTAR TESPİTİ
+        # Kural: Öncelik mutlaka "Ödenecek Tutar" satırında. Bulunamazsa: Vergi Hariç + Hesaplanan KDV - Tevkifat
+        if payable_amount > 0:
+            total_amount = payable_amount
+        elif tax_excluded > 0 and kdv_amt > 0:
+            total_amount = round(tax_excluded + kdv_amt - tevkifat_amt, 2)
+        elif gross_total > 0:
+            if tevkifat_amt > 0 and gross_total > tevkifat_amt:
+                total_amount = round(gross_total - tevkifat_amt, 2)
+            else:
+                total_amount = gross_total
+        else:
             gen_amt, gen_cur = self.find_amount(text_clean)
             if gen_amt > 0:
                 total_amount = gen_amt
                 if gen_cur: currency = gen_cur
 
-        # 3. MATEMATİKSEL TUTARLILIK VE DENGELEME
+        # Eksik KDV / Matrah Tamamlama
         if total_amount > 0 and tax_excluded > 0 and kdv_amt == 0.0:
-            kdv_amt = round(max(0.0, total_amount - tax_excluded), 2)
+            kdv_amt = round(max(0.0, total_amount + tevkifat_amt - tax_excluded), 2)
         elif tax_excluded > 0 and kdv_amt > 0 and total_amount == 0.0:
-            total_amount = round(tax_excluded + kdv_amt, 2)
+            total_amount = round(tax_excluded + kdv_amt - tevkifat_amt, 2)
         elif total_amount > 0 and kdv_amt > 0 and tax_excluded == 0.0:
-            tax_excluded = round(max(0.0, total_amount - kdv_amt), 2)
+            tax_excluded = round(max(0.0, total_amount + tevkifat_amt - kdv_amt), 2)
         elif total_amount > 0 and tax_excluded == 0.0 and kdv_amt == 0.0:
             # Standart KDV %20 varsayımı ile matrah ve KDV
             tax_excluded = round(total_amount / 1.20, 2)
             kdv_amt = round(total_amount - tax_excluded, 2)
 
-        # Eğer vergi hariç + kdv toplam tutara eşit değilse ve toplam 0 değilse doğrula
-        if tax_excluded > 0 and kdv_amt > 0:
-            calc_total = round(tax_excluded + kdv_amt, 2)
-            if total_amount == 0.0 or abs(calc_total - total_amount) > 0.05:
-                if total_amount < tax_excluded:
-                    total_amount = calc_total
+        # Doğrulama: Eğer Ödenecek Tutar bulunamamışsa beklenen toplamı teyit et
+        if payable_amount == 0.0 and tax_excluded > 0 and kdv_amt > 0:
+            expected_total = round(tax_excluded + kdv_amt - tevkifat_amt, 2)
+            if total_amount == 0.0 or abs(expected_total - total_amount) > 0.05:
+                total_amount = expected_total
 
-        return round(total_amount, 2), round(tax_excluded, 2), round(kdv_amt, 2), currency
+        # Son Doğrulama: Tevkifat tutarı hiçbir koşulda KDV tutarından büyük olamaz
+        if tevkifat_amt > 0 and kdv_amt > 0 and tevkifat_amt > kdv_amt:
+            tevkifat_amt = 0.0
+
+        return round(total_amount, 2), round(tax_excluded, 2), round(kdv_amt, 2), round(tevkifat_amt, 2), currency
 
     def find_tax_amounts(self, text: str) -> Tuple[float, float, str]:
         """Geriye dönük uyumluluk: (Vergi Hariç Tutar, KDV Tutarı, Para Birimi) döner."""
-        _, tax_ex, kdv, cur = self.find_all_amounts(text)
+        _, tax_ex, kdv, _, cur = self.find_all_amounts(text)
         return tax_ex, kdv, cur
 
     def process_pdf(self, pdf_path: str) -> Dict[str, Any]:
@@ -590,10 +668,11 @@ class PDFExtractor:
         1. Şirket / Şahıs İsmi
         2. Fatura No (Unique Key - GİB 16 hane standardı)
         3. Fatura Kesim Tarihi
-        4. Toplam Fiyat (Vergiler Dahil)
+        4. Toplam Fiyat (Ödenecek Tutar)
         5. Vergi Hariç Tutar
         6. KDV Tutarı
-        7. Son Ödeme Tarihi
+        7. Tevkifat Tutarı
+        8. Son Ödeme Tarihi
         """
         file_name = os.path.basename(pdf_path)
         text = self.get_full_text(pdf_path)
@@ -601,7 +680,7 @@ class PDFExtractor:
         company_name = self.find_company_name(text, file_name)
         invoice_no = self.find_invoice_number(text, file_name)
         invoice_date = self.find_invoice_date(text)
-        total_amount, tax_excluded_amount, kdv_amount, currency = self.find_all_amounts(text, file_name)
+        total_amount, tax_excluded_amount, kdv_amount, tevkifat_amount, currency = self.find_all_amounts(text, file_name)
         due_date = self.find_due_date(text)
 
         # Durum belirleme: Son Ödeme Tarihi yoksa pending_due_date
@@ -617,6 +696,7 @@ class PDFExtractor:
             "total_amount": total_amount,
             "tax_excluded_amount": tax_excluded_amount,
             "kdv_amount": kdv_amount,
+            "tevkifat": tevkifat_amount,
             "currency": currency,
             "due_date": due_date,
             "status": status,
